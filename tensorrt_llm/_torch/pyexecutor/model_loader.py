@@ -62,6 +62,7 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
+from .weight_snapshot import WeightSnapshot
 from .config_utils import (SSMStatePoolGeometry, is_hybrid_linear,
                            is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention,
@@ -984,6 +985,26 @@ def _load_checkpoint_into_model(
     load_weights_kwargs.update(extra_load_weights_kwargs or {})
     key_prefixes = load_weights_kwargs.get("key_prefixes")
 
+    # The state of a previous load of the same HF target checkpoint, restored
+    # instead of reading it (TLLM_WEIGHT_SNAPSHOT_DIR, see weight_snapshot).
+    snapshot = None
+    model_config = getattr(model, "model_config", None)
+    if (not is_draft_model and model_config is not None
+            and checkpoint_loader.checkpoint_format == CheckpointFormat.HF):
+        snapshot = WeightSnapshot.from_env(model=model,
+                                           checkpoint_dir=checkpoint_dir,
+                                           config=model_config,
+                                           mapping=mapping)
+    if snapshot is not None and snapshot.exists:
+        with timing_metric(population_metric.value, metrics):
+            restored = snapshot.restore(model)
+        if restored:
+            metrics.setdefault(preparation_metric.value, 0.0)
+            metrics.setdefault(finalization_metric.value, 0.0)
+            return None
+    if snapshot is not None:
+        snapshot.begin_capture(model)
+
     # If possible, use rank-striped read-ahead IO policy to faster reading:
     # - Must be HfCheckpointLoader, not its derived class
     # - weight_loader must be HfWeightLoader, not its derived class
@@ -1028,6 +1049,8 @@ def _load_checkpoint_into_model(
                 model_hooks.select_draft_weights(weights, key_prefixes),
                 weight_mapper, population_metric.value, metrics)
         metrics.setdefault(finalization_metric.value, 0.0)
+    if snapshot is not None:
+        snapshot.end_capture(model)
 
     _inspect_shadow_weight_load_plan(checkpoint_loader, checkpoint_dir,
                                      weight_mapper, **load_weights_kwargs)
