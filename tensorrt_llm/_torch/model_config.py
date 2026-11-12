@@ -822,7 +822,7 @@ class ModelConfig(Generic[TConfig]):
             "BertForSequenceClassification", "Qwen2ForProcessRewardModel",
             "Qwen2ForRewardModel", "LlamaForTextEmbedding",
             "PplxDeciderForDecision", "Qwen3ForTextEmbedding",
-            "Qwen3ForTextReranking"
+            "Qwen3ForTextReranking", "XLMRobertaModel"
         ]
         # TODO: should be 'not model_type == ModelType.ENCODER_ONLY'
         # once ModelType is used in pytorch flow.
