@@ -955,6 +955,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # itself a started context request still sits in pending_ctx, so
         # re-admitting it would spend the pages its own preemption released.
         preempted_ids: set[int] = set()
+        # Whether a context request of this pass was left without the pages it
+        # asked for.
+        ctx_out_of_pages = False
 
         # Long-prefill demotion (see __init__). Reorder here rather than on
         # requests_list: phase 1 walks that list by index, pending_ctx is this
@@ -965,13 +968,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
 
         def preempt_for_pages(req: LlmRequest) -> bool:
-            """Free pages for `req` by giving up one started request.
+            """Free pages for `req` by suspending or giving up one started request.
 
             A success ends the phase 2 loop, reserving the pages for the
-            request that paid a re-prefill for them. Letting a later context
-            request take them instead would leave `req` preempting again every
-            pass without ever being admitted.
+            request that paid a suspension or a re-prefill for them. Letting a
+            later context request take them instead would leave `req`
+            reclaiming again every pass without ever being admitted.
             """
+            nonlocal ctx_out_of_pages
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
             protected.add(req.py_request_id)
@@ -989,15 +993,26 @@ class KVCacheV2Scheduler(RequestScheduler):
                         break
                     if other.py_request_id in demoted_ids:
                         protected.add(other.py_request_id)
-            return self._try_preempt_for_pages(
+            requester_idx = pending_ctx_index[req.py_request_id]
+            locality_domain_id = getattr(req, "py_locality_domain_id", None)
+            reclaimed = self._try_suspend_for_pages(
+                requests_list,
+                protected,
+                inflight_request_ids,
+                evicted,
+                requester_idx,
+                locality_domain_id=locality_domain_id,
+            ) or self._try_preempt_for_pages(
                 requests_list,
                 protected,
                 inflight_request_ids,
                 recompute_paused,
                 preempted_ids,
-                pending_ctx_index[req.py_request_id],
-                locality_domain_id=getattr(req, "py_locality_domain_id", None),
+                requester_idx,
+                locality_domain_id=locality_domain_id,
             )
+            ctx_out_of_pages = ctx_out_of_pages or not reclaimed
+            return reclaimed
 
         # --- Phase 2: schedule deferred context / encoder requests ---
         # Generation PEFT pages are now fully committed in the budget.
@@ -1109,6 +1124,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
                     continue
                 if req.py_request_id in preempted_ids:
+                    continue
+                if ctx_out_of_pages and self._is_suspended_to_lower_tier(req):
+                    # Resuming it would take back the pages an older request
+                    # is waiting for. When the lower tier is full those pages
+                    # never left the GPU, so the resume would even succeed,
+                    # and the older request would suspend it again on every
+                    # pass instead of stalling into the preemption fallback.
                     continue
                 remote_mode = getattr(req, "py_csa2_remote_tail_mode", None)
                 if defer_remote_tail_context and remote_mode is not None:
@@ -1787,9 +1809,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # prepareResources for main cache), so include draft tokens.
         req.context_chunk_size = context_tokens
         if not self._try_allocate_context(req, context_tokens + draft_len):
-            # Out of pages. Give up one started request so this one can
-            # proceed, and retry next iteration: a failed resize leaves a
-            # first chunk suspended, so the retry has to go back through
+            # Out of pages. Suspend or give up one started request so this
+            # one can proceed, and retry next iteration: a failed resize leaves
+            # a first chunk suspended, so the retry has to go back through
             # prepare_context to resume it.
             if preempt_for_pages(req):
                 return ScheduleAction.STOP, 0, False
@@ -1843,12 +1865,18 @@ class KVCacheV2Scheduler(RequestScheduler):
     ) -> bool:
         """Free GPU pages for a suspended mid-prefill request that could not resume.
 
-        Under helix, bringing a suspended request's pages back can fail once
-        newer requests have taken the GPU pages, for example after its pages
-        moved to a tier below GPU. Like a failed resize, give up a newer
-        started request so the older one is not left waiting behind it.
+        Bringing a suspended request's pages back can fail once newer requests
+        have taken the GPU pages, for example after its pages moved to a tier
+        below GPU. Like a failed resize, reclaim them from a newer started
+        request (suspended first when a lower tier can take its pages), so the
+        older one is not left waiting behind requests that may be waiting for
+        pages too.
         """
-        return self.has_cp_helix and not req.is_first_context_chunk and preempt_for_pages(req)
+        return (
+            (self.has_cp_helix or self.kv_cache_manager.has_cache_tier_below_gpu)
+            and not req.is_first_context_chunk
+            and preempt_for_pages(req)
+        )
 
     def _try_schedule_context_chunked(
         self,
@@ -2685,6 +2713,67 @@ class KVCacheV2Scheduler(RequestScheduler):
     def _clear_request_runtime_state(self, req: LlmRequest) -> None:
         req.py_batch_idx = None
 
+    def _is_suspended_to_lower_tier(self, req: LlmRequest) -> bool:
+        """A started context request whose pages were handed to a lower tier."""
+        return (
+            self.kv_cache_manager.has_cache_tier_below_gpu
+            and req.state_value == self._context_init_state_value
+            and not req.is_first_context_chunk
+            and not self.kv_cache_manager.is_request_active(req.py_request_id)
+        )
+
+    def _try_suspend_for_pages(
+        self,
+        requests_list: RequestList,
+        protected_ids: set[int],
+        inflight_request_ids: set[int],
+        evicted: RequestList,
+        requester_idx: int,
+        locality_domain_id: int | None = None,
+    ) -> bool:
+        """Suspend one newer started request so a context request can allocate.
+
+        The context-side counterpart of `_try_evict_for_gen`. With a cache
+        tier below GPU a suspended request's pages migrate one level down, so
+        the victim keeps its prefill and resumes once the pages come back.
+        Without one, suspension frees nothing and `_try_preempt_for_pages` is
+        the only way to make room.
+
+        Only requests behind the requester are taken, newest first: an older
+        victim would retake the pages on its next pass, whether through this
+        path or through `_try_evict_for_gen`, and the two requests would
+        suspend each other forever. A blocked request with nothing behind it
+        waits for the older ones instead.
+
+        Under helix, `_try_preempt_for_pages` handles a blocked context
+        request alone.
+
+        Returns True when a request was suspended in this iteration.
+        """
+        if self.has_cp_helix or not self.kv_cache_manager.has_cache_tier_below_gpu:
+            return False
+        for i in range(len(requests_list) - 1, requester_idx, -1):
+            victim = requests_list[i]
+            if victim.py_request_id in protected_ids:
+                continue
+            # Its pages live in another domain's pool.
+            if _in_other_locality_domain(victim, locality_domain_id):
+                continue
+            # A request that is completing releases its pages by itself.
+            if victim.state_value == self._gen_to_complete_state_value:
+                continue
+            if not self._is_evictable(victim, inflight_request_ids):
+                continue
+            logger.debug(
+                f"[V2Scheduler] Suspending request {victim.py_request_id} "
+                f"(state={victim.state.name}) to free pages for context request "
+                f"{requests_list[requester_idx].py_request_id}"
+            )
+            self._suspend_request(victim)
+            evicted.append(victim)
+            return True
+        return False
+
     def _try_preempt_for_pages(
         self,
         requests_list: RequestList,
@@ -2699,8 +2788,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         The fallback for a pool that suspension cannot drain; see
         `KVCacheManagerV2.preempt_request`. With a cache tier below GPU, this
-        waits while an active decode request holds GPU pages; under helix it
-        falls back to preemption once none does.
+        waits while an active decode request holds GPU pages. Under helix it
+        falls back to preemption once none does; otherwise
+        `_try_suspend_for_pages` runs first, and this only takes over once no
+        newer request is left to suspend and a whole scheduling pass has
+        stalled: the suspended pages are then stuck on GPU, typically because
+        the lower tier is full.
 
         The victim leaves on `recompute_paused`, the same channel the
         generation side uses, because a re-prefill needs more teardown than the
@@ -2711,14 +2804,17 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Returns True when pages became available in this iteration.
         """
-        if self.kv_cache_manager.has_cache_tier_below_gpu:
+        has_lower_tier = self.kv_cache_manager.has_cache_tier_below_gpu
+        if has_lower_tier:
             # Wait while an active generation request holds GPU pages: they
             # come back when it finishes, or if a failing generation request
-            # suspends it; a blocked context request never triggers that
-            # suspend. Under helix, once no active generation request is left,
-            # every started request is mid-prefill or suspended, and none gives
-            # its pages back on its own, so fall through to recompute-pause.
-            if not self.has_cp_helix or any(
+            # suspends it. Under helix, once no active generation request is
+            # left, every started request is mid-prefill or suspended, and none
+            # gives its pages back on its own, so fall through to
+            # recompute-pause. Otherwise a blocked context request suspends the
+            # newer ones first (`_try_suspend_for_pages`): wait as long as some
+            # request makes progress.
+            if (not self.has_cp_helix and self._stalled_schedules == 0) or any(
                 r.is_generation_in_progress_state
                 and self.kv_cache_manager.is_request_active(r.py_request_id)
                 for r in requests_list
@@ -2732,7 +2828,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Newest first, so the requests closest to completing keep their
         # pages and the pool drains instead of thrashing.
         stop = -1
-        if self.has_cp_helix:
+        if self.has_cp_helix or has_lower_tier:
             # Only requests behind the requester, as the generation ladder
             # does: an older victim would retake the pages on the next pass
             # and preempt the requester in turn.
@@ -2922,6 +3018,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "kv_cache_config.max_tokens or "
                 "kv_cache_config.free_gpu_memory_fraction, or lower "
                 "max_num_tokens to hand memory back to the KV pool."
+            )
+        elif self.kv_cache_manager.has_cache_tier_below_gpu:
+            # Suspension and preemption both ran out of requests to take, so
+            # the blocked request does not fit by itself.
+            remedy = (
+                "A single request may not fit the GPU pool, or the host tier "
+                "may be full: increase kv_cache_config.free_gpu_memory_fraction, "
+                "max_tokens or host_cache_size, raise avg_seq_len for a hybrid "
+                "model with long prompts, or lower max_batch_size."
             )
         else:
             remedy = (
